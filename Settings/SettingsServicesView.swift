@@ -31,7 +31,7 @@ struct SettingsServicesView: View {
             // 已检测 Agent 分组
             ServiceListCard(
                 title: tr("Detected on this Mac", "正在使用"),
-                subtitle: tr("Drag rows to reorder Menu Bar and Popover display", "拖动行可调整菜单栏与弹出面板顺序"),
+                subtitle: tr("Drag rows to reorder", "拖动行可调整显示顺序"),
                 count: inUse.count,
                 isHighlighted: highlightedSection == "services-detected",
                 showColumnHeader: !inUse.isEmpty
@@ -176,17 +176,14 @@ struct SettingsServicesView: View {
         Binding(
             get: { settings.isProviderEnabled(app) },
             set: { newValue in
+                let wasActive = settings.isQuotaActive(for: app)
                 settings.setServiceEnabled(newValue, for: app)
                 if let usageApp = app.usageApp, usageApp != .cursor {
                     Task { await appState.usageService.localUsageSettingsDidChange(app: usageApp, enabled: newValue) }
                 }
-                // Antigravity / Cursor / Command Code / OpenCode Go / Google API 开启后立即取一次额度，不等下一轮调度。
-                guard newValue, [QuotaApp.antigravity, .cursor, .commandCode, .opencodeGo, .googleAPI].contains(app) else { return }
-                Task {
-                    if app == .googleAPI {
-                        await appState.loadGoogleAPI()
-                    }
-                    await appState.refreshQuotas(reason: .userInitiated)
+                appState.handleQuotaActivityChange(for: app, wasActive: wasActive)
+                if newValue, app == .cursor, !settings.isQuotaActive(for: .cursor) {
+                    Task { await appState.refreshQuotas(reason: .userInitiated) }
                 }
             }
         )
@@ -195,7 +192,22 @@ struct SettingsServicesView: View {
     private func menuBarBinding(for app: QuotaApp, settings: SettingsStore) -> Binding<Bool> {
         Binding(
             get: { settings.isProviderShownInMenuBar(app) },
-            set: { settings.setProviderShownInMenuBar($0, for: app) }
+            set: { newValue in
+                let wasActive = settings.isQuotaActive(for: app)
+                settings.setProviderShownInMenuBar(newValue, for: app)
+                appState.handleQuotaActivityChange(for: app, wasActive: wasActive)
+            }
+        )
+    }
+
+    private func popoverBinding(for app: QuotaApp, settings: SettingsStore) -> Binding<Bool> {
+        Binding(
+            get: { settings.isProviderShownInPopover(app) },
+            set: { newValue in
+                let wasActive = settings.isQuotaActive(for: app)
+                settings.setProviderShownInPopover(newValue, for: app)
+                appState.handleQuotaActivityChange(for: app, wasActive: wasActive)
+            }
         )
     }
 
@@ -203,8 +215,10 @@ struct SettingsServicesView: View {
         Binding(
             get: { settings.isProviderShownInFloatingHUD(app) },
             set: { newValue in
+                let wasActive = settings.isQuotaActive(for: app)
                 settings.setProviderShownInFloatingHUD(newValue, for: app)
                 FloatingPanelController.shared.sync()
+                appState.handleQuotaActivityChange(for: app, wasActive: wasActive)
             }
         )
     }
@@ -347,6 +361,18 @@ struct SettingsServicesView: View {
         }
         if let offHint = offHint(for: app), !settings.isProviderEnabled(app) {
             sourceLines.append(offHint)
+        } else if settings.isProviderEnabled(app) && !settings.isQuotaActive(for: app) {
+            sourceLines.append(
+                app.usageApp != nil
+                    ? tr(
+                        "Online quota refresh and alerts are paused while all display locations are off. Usage statistics stay active.",
+                        "展示位置全部关闭，已暂停在线额度刷新与提醒；用量统计仍照常运行。"
+                    )
+                    : tr(
+                        "Online quota refresh and alerts are paused while all display locations are off.",
+                        "展示位置全部关闭，已暂停在线额度刷新与提醒。"
+                    )
+            )
         }
         if claudeDesktopDenied {
             isDetected = true
@@ -381,7 +407,7 @@ struct SettingsServicesView: View {
             }
         }
 
-        let error = settings.isProviderEnabled(app) && info.signedIn ? appState.quotaError(for: app) : nil
+        let error = settings.isQuotaActive(for: app) && info.signedIn ? appState.quotaError(for: app) : nil
 
         var actions: [ServiceAction] = []
         if app == .codex, info.signedIn {
@@ -439,6 +465,7 @@ struct SettingsServicesView: View {
             isEnabled: serviceEnabledBinding(for: app, settings: settings),
             toggleHelp: toggleHelp(for: app),
             showInMenuBar: provider.supportsMenuBar ? menuBarBinding(for: app, settings: settings) : nil,
+            showInPopover: provider.supportsPopover ? popoverBinding(for: app, settings: settings) : nil,
             showInFloatingHUD: provider.supportsFloatingHUD ? floatingBinding(for: app, settings: settings) : nil
         )
     }
@@ -497,6 +524,7 @@ struct SettingsServicesView: View {
             isEnabled: usageStatsBinding(for: app, settings: settings),
             toggleHelp: defaultToggleHelp,
             showInMenuBar: nil,
+            showInPopover: nil,
             showInFloatingHUD: nil
         )
     }
@@ -618,7 +646,7 @@ private struct ServiceListCard<Content: View>: View {
                     Text(tr("Display in", "展示位置"))
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.tertiary)
-                        .frame(width: ServiceRowMetrics.destination * 2, alignment: .center)
+                        .frame(width: ServiceRowMetrics.destinationsWidth, alignment: .center)
                     Color.clear.frame(width: ServiceRowMetrics.info, height: 1)
                     Text(tr("Active", "启用"))
                         .font(.system(size: 10.5, weight: .medium))
@@ -671,6 +699,7 @@ private struct ServiceEntry: Identifiable {
     let isEnabled: Binding<Bool>
     let toggleHelp: String
     let showInMenuBar: Binding<Bool>?
+    let showInPopover: Binding<Bool>?
     let showInFloatingHUD: Binding<Bool>?
 }
 
@@ -776,12 +805,19 @@ private struct ServiceRowView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.trailing, 8)
 
-            // 菜单栏与悬浮窗展示位按钮（等宽对齐列头）
+            // 菜单栏、弹出面板与悬浮窗展示位按钮（等宽对齐列头）
             HStack(spacing: ServiceRowMetrics.destinationItemGap) {
                 destinationToggle(
                     binding: entry.showInMenuBar,
                     label: tr("Menu Bar", "菜单栏"),
                     accessibilityName: tr("Menu Bar", "菜单栏"),
+                    unavailable: false,
+                    unavailableMessage: nil
+                )
+                destinationToggle(
+                    binding: entry.showInPopover,
+                    label: tr("Popover", "弹出面板"),
+                    accessibilityName: tr("Popover", "弹出面板"),
                     unavailable: false,
                     unavailableMessage: nil
                 )
@@ -793,7 +829,7 @@ private struct ServiceRowView: View {
                     unavailableMessage: floatingDisabledHelp
                 )
             }
-            .frame(width: ServiceRowMetrics.destination * 2, alignment: .center)
+            .frame(width: ServiceRowMetrics.destinationsWidth, alignment: .center)
             .opacity(isEnabled ? 1 : 0.38)
 
             ServiceInfoButton(entry: entry, isPresented: $showInfoPopover)

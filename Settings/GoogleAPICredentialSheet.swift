@@ -525,10 +525,10 @@ struct GoogleAPICredentialSheet: View {
             if appState.googleAPIAccount != nil, !settings.isProviderEnabled(.googleAPI) {
                 settings.setServiceEnabled(true, for: .googleAPI)
             }
-            if settings.isProviderEnabled(.googleAPI) {
+            if settings.isQuotaActive(for: .googleAPI) {
                 await appState.refreshQuotas(reason: .userInitiated)
+                await appState.refreshGoogleAPILocalUsageIfNeeded()
             }
-            await appState.refreshGoogleAPILocalUsageIfNeeded()
             isSaving = false
             dismiss()
         }

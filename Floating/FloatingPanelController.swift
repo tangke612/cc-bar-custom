@@ -86,8 +86,10 @@ final class FloatingPanelController: NSObject {
     }
 
     @objc private func hideFromMenu() {
+        let previous = AppState.snapshotQuotaActivity()
         SettingsStore.shared.floatingEnabled = false
         sync()
+        appState?.handleQuotaActivityChanges(previousActive: previous)
     }
 
     @objc private func openSettingsFromMenu() {

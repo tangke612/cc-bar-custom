@@ -23,7 +23,13 @@ final class GoogleAPITests: XCTestCase {
         XCTAssertEqual(desc?.title, "Google API")
         XCTAssertEqual(desc?.showsCost, true)
         XCTAssertEqual(desc?.supportsMenuBar, true)
+        XCTAssertEqual(desc?.supportsPopover, true)
         XCTAssertEqual(desc?.supportsFloatingHUD, true)
+        let displayDefaults = ProviderDisplaySettings.defaults(for: .googleAPI)
+        XCTAssertFalse(displayDefaults.enabled)
+        XCTAssertTrue(displayDefaults.menuBar)
+        XCTAssertTrue(displayDefaults.popover)
+        XCTAssertTrue(displayDefaults.floatingHUD)
 
         let aiKey = "AIza" + "SyTestFakeKey1234567890"
         let vertexKey = "AQ." + "Ab8RN6TestFakeVertexExpressKey123"
